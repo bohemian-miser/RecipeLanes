@@ -121,3 +121,11 @@ Changes from the old rules: `icon_queue` was `allow read, write: if true` — **
 2. **Thinking tokens are billed against `maxOutputTokens`.** On Gemini 2.5 a long internal "think" can consume the whole budget and truncate the answer. Classification into a fixed table needs none, so the call sets `thinkingConfig: { thinkingBudget: 0 }`, and a `MAX_TOKENS` finish is handled by **halving the batch** rather than retrying the identical over-long request.
 
 **Open taxonomy gap for the owner:** baking powder, baking soda and yeast have no home in the twelve categories and land in `other`. Needs a decision (new category / fold into `herbs_spices` / accept) before the full prod run.
+
+---
+
+## 2026-12-27 — Feedback triage was failing silently for seven weeks
+
+**⚠️ INCIDENT — green runs that triaged nothing.** From 2026-11-06, 50 of 51 *Feedback Triage* runs died on the Gemini call with `402: Your prepayment credits are depleted`, yet GitHub showed each one as a success. (The other, 12-25, failed in `npm ci` and did go red.) No report is lost: a doc is only marked `triage` once handled, so the backlog is still in Firestore and is picked up by the first run after the credit is topped up.
+
+**Root cause of the silence.** The step was `gemini … | tee log` under GitHub's default `bash -e`, which has no `pipefail`, so the step reported `tee`'s exit code. The issue solver and comment responder had the same line. All three now `set -o pipefail`, so an empty balance or a bad key turns the run red.

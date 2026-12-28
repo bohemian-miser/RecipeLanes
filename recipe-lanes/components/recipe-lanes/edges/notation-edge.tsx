@@ -48,8 +48,8 @@ interface NotationEdgeProps {
   data?: { kind?: 'spine' | 'drop' | 'cross' };
 }
 
-// Anchor point for a notation edge endpoint. Verb circles and station badges
-// are symmetric, so their geometric center is right. MinimalNode-rendered
+// Anchor point for a notation edge endpoint. Verb circles are
+// symmetric, so their geometric center is right. MinimalNode-rendered
 // leaves/states are icon-container-on-top + label-below: their geometric
 // center lands on the LABEL, so aim at the icon container's center instead
 // (container height by theme/type, same constants as edge-anchors.ts).

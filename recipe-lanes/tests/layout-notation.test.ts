@@ -4,10 +4,7 @@ import {
     calculateNotationLayout,
     notationLabelBox,
     notationSpineHalfExtent,
-    notationStationInkRight,
-    reanchorNotationStations,
     NOTATION,
-    NOTATION_STATION_ID_PREFIX,
     type NotationVisualNode,
 } from '../lib/recipe-lanes/layout-notation';
 import {
@@ -17,7 +14,6 @@ import {
     LEAF_LABEL_MAX_LINES,
     MINIMAL_CONTAINER,
     MINIMAL_LABEL_PULL_UP,
-    STATION_LABEL_MAX_WIDTH,
     VERB_LABEL_MAX_LINES,
     VERB_LABEL_WIDTH,
 } from '../lib/recipe-lanes/notation-metrics';
@@ -54,9 +50,8 @@ describe('calculateNotationLayout', () => {
     const byId = new Map(layout.nodes.map(n => [n.id, n]));
 
     it('gives each lane row a distinct y', () => {
-        const station1 = stationFor(layout, 'lane1');
-        const station2 = stationFor(layout, 'lane2');
-        assert.notStrictEqual(station1.y, station2.y);
+        const rowY = (id: string) => byId.get(id)!.y + byId.get(id)!.spineOffset!;
+        assert.notStrictEqual(rowY('action1'), rowY('action3'));
     });
 
     it('orders same-lane actions topologically, left to right', () => {
@@ -102,8 +97,6 @@ describe('calculateNotationLayout', () => {
         assert.strictEqual(byId.get('action2')!.role, 'verb'); // "Heat" matches
         assert.strictEqual(byId.get('action3')!.role, 'verb'); // "Boil" matches
         assert.strictEqual(byId.get('action4')!.role, 'state'); // "Assemble" matches nothing
-        assert.ok(stationFor(layout, 'lane1'));
-        assert.ok(stationFor(layout, 'lane2'));
     });
 
     it('produces finite, non-overlapping-in-principle bounds', () => {
@@ -309,17 +302,7 @@ function overlappingPairs(layout: ReturnType<typeof calculateNotationLayout>): s
 
 const centerX = (n: NotationVisualNode) => n.x + n.width / 2;
 
-// Station badges and their stub edges are located the way production locates
-// them — by role and by the synthetic marker. Never by id shape: the whole
-// point of the round-2 fix is that a real node may own an id that looks
-// synthetic.
 type Layout = ReturnType<typeof calculateNotationLayout>;
-const stationFor = (layout: Layout, laneId: string) =>
-    layout.nodes.find(n => n.role === 'station' && n.laneId === laneId)!;
-const stubFor = (layout: Layout, laneId: string) => {
-    const badge = stationFor(layout, laneId);
-    return layout.edges.find(e => e.synthetic && e.sourceId === badge.id);
-};
 
 describe('notation label estimator', () => {
     it('is monotone non-decreasing in text length', () => {
@@ -459,15 +442,6 @@ describe('calculateNotationLayout spacing invariants', () => {
         //     a lane's first unconstrained item starts at ROW_START_X.
         it(`${name}: spine placement is compact (no dead space)`, () => {
             const byId = new Map(layout.nodes.map(n => [n.id, n]));
-            const labelOfLane = new Map(graph.lanes.map(l => [l.id, l.label]));
-            // A row's first item starts at ROW_START_X unless its own station
-            // badge's ink reaches further right.
-            const laneFloor = (laneId: string, item: NotationVisualNode) => Math.max(
-                NOTATION.ROW_START_X,
-                notationStationInkRight(labelOfLane.get(laneId) ?? '')
-                    + NOTATION.STATION_LABEL_GAP
-                    + notationSpineHalfExtent(item),
-            );
             const byLane = new Map<string, NotationVisualNode[]>();
             for (const n of layout.nodes) {
                 if (n.role !== 'verb' && n.role !== 'state') continue;
@@ -479,7 +453,7 @@ describe('calculateNotationLayout spacing invariants', () => {
             for (const [laneId, items] of byLane) {
                 items.sort((a, b) => centerX(a) - centerX(b));
                 items.forEach((item, i) => {
-                    let expected: number = laneFloor(laneId, item);
+                    let expected: number = NOTATION.ROW_START_X;
                     if (i > 0) {
                         const prev = items[i - 1];
                         expected = centerX(prev) + Math.max(
@@ -505,7 +479,7 @@ describe('calculateNotationLayout spacing invariants', () => {
                     .filter(src => src && (src.role === 'verb' || src.role === 'state'));
                 if (firstInputs.length === 0) {
                     assert.strictEqual(
-                        centerX(items[0]), laneFloor(laneId, items[0]),
+                        centerX(items[0]), NOTATION.ROW_START_X,
                         `${laneId}: unconstrained first spine item should be flush at its row floor`,
                     );
                     flushLanes++;
@@ -526,7 +500,7 @@ describe('calculateNotationLayout spacing invariants', () => {
         // Guard-rail on the fixture itself: if it ever degenerates to a handful
         // of nodes the "0 overlaps" assertion above becomes meaningless.
         const layout = calculateNotationLayout(buildTortureGraph());
-        assert.ok(layout.nodes.length >= 30, `expected a dense fixture, got ${layout.nodes.length} nodes`);
+        assert.ok(layout.nodes.length >= 28, `expected a dense fixture, got ${layout.nodes.length} nodes`);
         assert.strictEqual(overlappingPairs(layout).length, 0);
     });
 });
@@ -782,58 +756,6 @@ describe('notation cross-edge channel depth', () => {
     });
 });
 
-// ── Station label / first item clearance ─────────────────────────────────────
-describe('notation station label clearance', () => {
-    // 'Assemble …' matches no cooking verb, so it renders as a full-width
-    // MinimalNode on the spine — the widest thing a row can start with, and
-    // the case where a long station name actually costs space.
-    const laneGraph = (label: string): RecipeGraph => ({
-        lanes: [{ id: 'l', label, type: 'cook' }],
-        nodes: [
-            { id: 'a', laneId: 'l', type: 'action', text: 'Assemble everything', visualDescription: '' },
-            { id: 'b', laneId: 'l', type: 'action', text: 'Serve it', visualDescription: '', inputs: ['a'] },
-        ],
-    });
-
-    const clearsItsLabel = (l: ReturnType<typeof calculateNotationLayout>) => {
-        const station = l.nodes.find(n => n.role === 'station')!;
-        const labelBox = notationLabelBox(station);
-        const first = l.nodes.find(n => n.id === 'a')!;
-        assert.ok(
-            centerX(first) - notationSpineHalfExtent(first) >= labelBox.x + labelBox.width + NOTATION.STATION_LABEL_GAP - EPS,
-            'first item ink overlaps the station label',
-        );
-        assert.deepStrictEqual(overlappingPairs(l), []);
-    };
-
-    it('pushes the first spine item clear of a long station label', () => {
-        const short = calculateNotationLayout(laneGraph('Pot'));
-        const long = calculateNotationLayout(laneGraph('Large heavy-based saucepan'));
-        const firstX = (l: typeof short) => centerX(l.nodes.find(n => n.id === 'a')!);
-        assert.strictEqual(firstX(short), NOTATION.ROW_START_X, 'a short label must not cost any space');
-        assert.ok(firstX(long) > firstX(short), 'a long station label must push its row right');
-        clearsItsLabel(short);
-        clearsItsLabel(long);
-    });
-
-    it('caps the station label estimate so one long name cannot own the canvas', () => {
-        const absurd = 'A'.repeat(400);
-        assert.ok(notationStationInkRight(absurd) <= NOTATION.STATION_X + STATION_LABEL_MAX_WIDTH / 2 + EPS);
-        const layout = calculateNotationLayout(laneGraph(absurd));
-        const station = layout.nodes.find(n => n.role === 'station')!;
-        assert.ok(notationLabelBox(station).width <= STATION_LABEL_MAX_WIDTH + EPS);
-    });
-
-    it('accounts for uppercase: a station label estimates wider than the same text as a leaf', () => {
-        // Station labels render uppercase with letter-spacing; the generic
-        // lowercase estimate would under-measure them.
-        const text = 'Stovetop';
-        const generic = estimateLabel(text, 10, Number.MAX_SAFE_INTEGER, 1).width;
-        const asStation = notationStationInkRight(text) - NOTATION.STATION_X;
-        assert.ok(asStation * 2 > generic, `uppercase not accounted for: ${asStation * 2} <= ${generic}`);
-    });
-});
-
 // ── Lost and found ───────────────────────────────────────────────────────────
 describe('notation lost-and-found column', () => {
     // Nodes whose laneId names no declared lane are parked below the last row.
@@ -889,409 +811,45 @@ describe('notation lost-and-found column', () => {
     });
 });
 
-// ── Saved-layout restore (issue #268 overlay) ────────────────────────────────
-describe('reanchorNotationStations', () => {
-    const graph = buildTortureGraph();
+// ── Nothing but the recipe (issue #349) ──────────────────────────────────────
+// Notation used to pin a badge per lane at the left of its row, joined to the
+// first step by a made-up edge. Everything on the canvas is now a real node or
+// a real dependency, so all of it can be moved.
+describe('notation draws only the recipe', () => {
+    for (const [name, graph] of [
+        ['standard fixture', buildGraph()],
+        ['torture fixture', buildTortureGraph()],
+    ] as Array<[string, RecipeGraph]>) {
+        const layout = calculateNotationLayout(graph);
 
-    it('is a no-op on a fresh layout', () => {
-        const fresh = calculateNotationLayout(graph);
-        assert.deepStrictEqual(reanchorNotationStations(fresh), fresh);
-    });
-
-    it('puts a badge back on its row after stale saved positions are overlaid', () => {
-        // Exactly what the restore overlay does: real nodes take their saved
-        // y (here, from the OLD fixed-grid pitch), station badges keep the
-        // freshly computed one. Before re-anchoring, the badge floats off its
-        // own row with a diagonal stub edge climbing to it.
-        const fresh = calculateNotationLayout(graph);
-        const SAVED_SHIFT = 260;
-        const overlaid = {
-            ...fresh,
-            nodes: fresh.nodes.map(n => (n.role === 'station' ? n : { ...n, y: n.y + SAVED_SHIFT })),
-        };
-
-        const fixed = reanchorNotationStations(overlaid);
-        for (const lane of graph.lanes) {
-            const badge = stationFor(fixed, lane.id);
-            const rowItems = fixed.nodes
-                .filter(n => n.laneId === lane.id && !n.stray && (n.role === 'verb' || n.role === 'state'))
-                .sort((a, b) => centerX(a) - centerX(b));
-            const anchor = rowItems[0];
-            assert.strictEqual(
-                badge.y + badge.height / 2,
-                anchor.y + anchor.height / 2,
-                `${lane.id}: badge is not on its row's spine line`,
+        it(`${name}: every layout node is a recipe node`, () => {
+            assert.deepStrictEqual(
+                layout.nodes.map(n => n.id).sort(),
+                graph.nodes.map(n => n.id).sort(),
             );
-            // …and the stub edge terminates at that same leftmost item.
-            const stub = stubFor(fixed, lane.id)!;
-            assert.strictEqual(stub.targetId, anchor.id);
-        }
-    });
-
-    it('re-targets the stub when a drag makes a different item leftmost', () => {
-        const fresh = calculateNotationLayout(graph);
-        const stubBefore = stubFor(fresh, 'prep')!;
-        // Drag the prep lane's LAST step to the far left of the row.
-        const prep = fresh.nodes
-            .filter(n => n.laneId === 'prep' && (n.role === 'verb' || n.role === 'state'))
-            .sort((a, b) => centerX(a) - centerX(b));
-        const dragged = prep[prep.length - 1];
-        const moved = {
-            ...fresh,
-            nodes: fresh.nodes.map(n => (n.id === dragged.id ? { ...n, x: -500, y: n.y + 40 } : n)),
-        };
-
-        const fixed = reanchorNotationStations(moved);
-        const stub = stubFor(fixed, 'prep')!;
-        assert.notStrictEqual(stub.targetId, stubBefore.targetId);
-        assert.strictEqual(stub.targetId, dragged.id);
-        assert.strictEqual(stub.id, `${stub.sourceId}->${dragged.id}`);
-        const badge = stationFor(fixed, 'prep');
-        const movedNode = fixed.nodes.find(n => n.id === dragged.id)!;
-        assert.strictEqual(badge.y + badge.height / 2, movedNode.y + movedNode.height / 2);
-    });
-
-    it('never anchors a badge to a lost-and-found stray', () => {
-        // Strays render with role 'state' in a column far below the rows. If
-        // one ever carries a real laneId, anchoring to it would drag the badge
-        // off the bottom of the canvas.
-        const base = calculateNotationLayout({
-            lanes: [{ id: 'l', label: 'L', type: 'cook' }],
-            nodes: [{ id: 'a', laneId: 'l', type: 'action', text: 'Boil it', visualDescription: '' }],
-        });
-        const a = base.nodes.find(n => n.id === 'a')!;
-        const withStray = {
-            ...base,
-            nodes: [...base.nodes, {
-                id: 'parked', role: 'state' as const, x: -900, y: a.y + 4000,
-                width: 120, height: 80, laneId: 'l', stray: true as const,
-                data: { id: 'parked', laneId: 'l', type: 'action' as const, text: 'Orphan', visualDescription: '' },
-            }],
-        };
-        const fixed = reanchorNotationStations(withStray);
-        const badge = fixed.nodes.find(n => n.role === 'station')!;
-        assert.strictEqual(badge.y + badge.height / 2, a.y + a.height / 2);
-        assert.strictEqual(stubFor(fixed, 'l')!.targetId, 'a');
-    });
-});
-
-// ── #349: the badge is "fixed on the left" only until the row moves ─────────
-// A badge pinned at STATION_X while its row is dragged leftwards is a badge
-// the row runs through — it prints over the node that is now leftmost and its
-// stub edge doubles back right-to-left. The re-anchor owns x as well as y.
-describe('reanchorNotationStations horizontal clearance (#349)', () => {
-    const graph = buildTortureGraph();
-
-    // The clearance a fresh row is built with: the badge's whole ink (circle
-    // or capped label, whichever is wider) plus STATION_LABEL_GAP, measured
-    // against the leftmost item's ink — not its box.
-    const inkLeftOf = (n: NotationVisualNode) => centerX(n) - notationSpineHalfExtent(n);
-    const leftmostSpineItem = (layout: Layout, laneId: string) =>
-        layout.nodes
-            .filter(n => n.laneId === laneId && !n.stray && (n.role === 'verb' || n.role === 'state'))
-            .sort((a, b) => centerX(a) - centerX(b))[0];
-
-    /** The overlay a leftward drag produces: one real node moved, badge pinned. */
-    const dragLeft = (layout: Layout, nodeId: string, toX: number): Layout => ({
-        ...layout,
-        nodes: layout.nodes.map(n => (n.id === nodeId ? { ...n, x: toX } : n)),
-    });
-
-    it('pulls a badge left of a row dragged under it, keeping the row-start gap', () => {
-        const fresh = calculateNotationLayout(graph);
-        const dragged = leftmostSpineItem(fresh, 'stove');
-        const moved = dragLeft(fresh, dragged.id, -420);
-
-        const pinned = stationFor(moved, 'stove');
-        const reanchored = reanchorNotationStations(moved);
-        const fixed = stationFor(reanchored, 'stove');
-        const draggedNow = reanchored.nodes.find(n => n.id === dragged.id)!;
-
-        // Precondition: pinned at STATION_X the badge really is stranded to the
-        // RIGHT of its own row — the bug this test is about.
-        assert.ok(centerX(pinned) > centerX(draggedNow), 'fixture does not reproduce the overlap');
-
-        assert.ok(centerX(fixed) < centerX(draggedNow), 'badge is still right of its row');
-        assert.ok(
-            occupiedBox(fixed).x2 <= inkLeftOf(draggedNow) - NOTATION.STATION_LABEL_GAP + EPS,
-            `badge ink (right edge ${occupiedBox(fixed).x2}) does not clear the row's leftmost ` +
-            `item (ink left ${inkLeftOf(draggedNow)}) by STATION_LABEL_GAP`,
-        );
-    });
-
-    it('stops the badge printing over the node that a drag made leftmost', () => {
-        const fresh = calculateNotationLayout(graph);
-        const dragged = leftmostSpineItem(fresh, 'prep');
-        // Straight onto the badge column.
-        const moved = dragLeft(fresh, dragged.id, NOTATION.STATION_X - 20);
-
-        assert.ok(
-            overlaps(occupiedBox(stationFor(moved, 'prep')), occupiedBox(
-                moved.nodes.find(n => n.id === dragged.id)!,
-            )),
-            'fixture does not reproduce the overlap',
-        );
-
-        const fixed = reanchorNotationStations(moved);
-        assert.ok(
-            !overlaps(occupiedBox(stationFor(fixed, 'prep')), occupiedBox(
-                fixed.nodes.find(n => n.id === dragged.id)!,
-            )),
-            'badge still overlaps the node a drag put on its column',
-        );
-    });
-
-    it('keeps every stub edge running left-to-right after a leftward drag', () => {
-        const fresh = calculateNotationLayout(graph);
-        // Every lane's leftmost step dragged into (or past) the badge column.
-        let moved: Layout = fresh;
-        graph.lanes.forEach((lane, i) => {
-            const item = leftmostSpineItem(moved, lane.id);
-            moved = dragLeft(moved, item.id, -60 * (i + 1));
         });
 
-        const fixed = reanchorNotationStations(moved);
-        for (const lane of graph.lanes) {
-            const stub = stubFor(fixed, lane.id)!;
-            const badge = fixed.nodes.find(n => n.id === stub.sourceId)!;
-            const target = fixed.nodes.find(n => n.id === stub.targetId)!;
-            assert.ok(
-                centerX(badge) < centerX(target),
-                `${lane.id}: stub edge doubles back (badge ${centerX(badge)} >= target ${centerX(target)})`,
-            );
-        }
-    });
-
-    it('reserves a long station label, not just the badge circle', () => {
-        const longLabel = 'Enormous cast iron skillet station';
-        const base = calculateNotationLayout({
-            lanes: [{ id: 'l', label: longLabel, type: 'cook' }],
-            nodes: [
-                { id: 'a', laneId: 'l', type: 'action', text: 'Boil it', visualDescription: '' },
-            ],
+        it(`${name}: every edge is one of its target's inputs`, () => {
+            const byId = new Map(graph.nodes.map(n => [n.id, n]));
+            for (const e of layout.edges) {
+                assert.ok(byId.get(e.targetId)?.inputs?.includes(e.sourceId), `${e.id} is not in the recipe`);
+            }
         });
-        const moved = dragLeft(base, 'a', -300);
-        const fixed = reanchorNotationStations(moved);
-        const badge = stationFor(fixed, 'l');
-        const a = fixed.nodes.find(n => n.id === 'a')!;
-
-        // The label is capped, so this is the capped width — the same number
-        // the fresh layout reserves through notationStationInkRight.
-        const inkHalf = notationStationInkRight(longLabel) - NOTATION.STATION_X;
-        assert.ok(inkHalf > NOTATION.STATION_SIZE / 2, 'fixture label is not wider than the circle');
-        assert.ok(
-            centerX(badge) + inkHalf <= inkLeftOf(a) - NOTATION.STATION_LABEL_GAP + EPS,
-            'a long station name is not cleared of the row it labels',
-        );
-    });
-
-    it('never pushes a badge right of its column when a row is dragged away', () => {
-        const fresh = calculateNotationLayout(graph);
-        const before = stationFor(fresh, 'oven');
-        // Drag the whole oven row far to the right: the badge column is what
-        // lines the rows up, so the badge must stay put.
-        const moved = {
-            ...fresh,
-            nodes: fresh.nodes.map(n => (n.laneId === 'oven' && n.role !== 'station'
-                ? { ...n, x: n.x + 1200 }
-                : n)),
-        };
-
-        const fixed = stationFor(reanchorNotationStations(moved), 'oven');
-        assert.strictEqual(fixed.x, before.x);
-    });
-
-    it('leaves x alone on a layout whose rows were never dragged', () => {
-        // Guards the no-op the restore path depends on: the fresh clearance is
-        // recomputed here through different float ops, and sub-pixel drift
-        // would shift every badge on every reload.
-        const fresh = calculateNotationLayout(graph);
-        const shifted = {
-            ...fresh,
-            nodes: fresh.nodes.map(n => (n.role === 'station' ? n : { ...n, y: n.y + 260 })),
-        };
-        const fixed = reanchorNotationStations(shifted);
-        for (const lane of graph.lanes) {
-            assert.strictEqual(
-                stationFor(fixed, lane.id).x,
-                stationFor(fresh, lane.id).x,
-                `${lane.id}: badge x drifted on a row that only moved vertically`,
-            );
-        }
-    });
-});
-
-describe('notation station spine stub', () => {
-    const graph = buildTortureGraph();
-    const layout = calculateNotationLayout(graph);
-
-    it('draws one spine stub from each station badge to its row s first step', () => {
-        for (const lane of graph.lanes) {
-            const stub = stubFor(layout, lane.id);
-            assert.ok(stub, `lane ${lane.id} has no station spine stub`);
-            assert.strictEqual(stub!.kind, 'spine');
-            const first = layout.nodes
-                .filter(n => n.laneId === lane.id && (n.role === 'verb' || n.role === 'state'))
-                .sort((a, b) => centerX(a) - centerX(b))[0];
-            assert.strictEqual(stub!.targetId, first.id);
-        }
-    });
-
-    it('is recognisable as synthetic so the save path can drop it', () => {
-        const synthetic = layout.edges.filter(e => e.synthetic);
-        assert.strictEqual(synthetic.length, graph.lanes.length);
-        // Real edges never originate at a station badge.
-        for (const e of layout.edges) {
-            if (e.synthetic) continue;
-            assert.ok(graph.nodes.some(n => n.id === e.sourceId), `edge ${e.id} has a non-graph source`);
-        }
-    });
-
-    it('marks the stub on the ONE edge it mints and nothing else', () => {
-        for (const e of layout.edges) {
-            const isStub = layout.nodes.some(n => n.role === 'station' && n.id === e.sourceId);
-            assert.strictEqual(
-                e.synthetic === true, isStub,
-                `edge ${e.id}: synthetic flag disagrees with whether its source is a badge`,
-            );
-        }
-    });
-});
-
-// ── Id-shape corruption (round-2 review, repro-confirmed) ────────────────────
-// A recipe node id is an unconstrained string straight from the LLM, so a real
-// node CAN be called `notation-station-<a lane that exists>`. Everything that
-// used to recognise a station badge by testing that prefix then matched the
-// real node: the layout minted a duplicate id (ReactFlow renders one, and
-// buildGraphForSave — which intersects graph.nodes with the RENDERED nodes —
-// deletes the other from the recipe), and the re-anchor re-pointed the real
-// node's real edges, rewriting its consumers' `inputs` on the next save.
-describe('notation ids that look synthetic but are not', () => {
-    // Deliberately spells the OLD synthetic id for a lane that exists.
-    const EVIL_ID = 'notation-station-prep';
-
-    function evilGraph(): RecipeGraph {
-        return {
-            lanes: [
-                { id: 'prep', label: 'Prep', type: 'prep' },
-                { id: 'cook', label: 'Cook', type: 'cook' },
-            ],
-            nodes: [
-                { id: 'i-onion', laneId: 'prep', type: 'ingredient', text: 'one onion', visualDescription: 'onion' },
-                { id: EVIL_ID, laneId: 'prep', type: 'action', text: 'Clean down the station', visualDescription: '', inputs: ['i-onion'] },
-                { id: 'consumer', laneId: 'prep', type: 'action', text: 'Carry on cooking', visualDescription: '', inputs: [EVIL_ID] },
-                { id: 'c-1', laneId: 'cook', type: 'action', text: 'Boil the water', visualDescription: '' },
-            ],
-        };
     }
 
-    const layout = calculateNotationLayout(evilGraph());
-
-    it('emits no duplicate layout node ids', () => {
-        const ids = layout.nodes.map(n => n.id);
-        assert.strictEqual(new Set(ids).size, ids.length, `duplicate ids: ${ids.join(', ')}`);
-        assertEveryNodePlacedOnce(evilGraph());
-    });
-
-    it('renames the badge when a real node occupies its exact minted id', () => {
-        // The `§` prefix makes a clash unlikely, not impossible — ids are
-        // unconstrained strings. The minting site widens until unique, so that
-        // "unlikely" never has to be load-bearing.
-        const g: RecipeGraph = {
-            lanes: [{ id: 'prep', label: 'Prep', type: 'prep' }],
-            nodes: [
-                { id: `${NOTATION_STATION_ID_PREFIX}prep`, laneId: 'prep', type: 'action', text: 'Adversarial', visualDescription: '' },
-                { id: 'real', laneId: 'prep', type: 'action', text: 'Boil it', visualDescription: '' },
-            ],
+    it('starts a row at the same x however long its lane name is', () => {
+        const at = (label: string) => {
+            const graph = buildGraph();
+            graph.lanes[0].label = label;
+            return calculateNotationLayout(graph).nodes.map(n => [n.id, n.x, n.y]);
         };
-        const l = calculateNotationLayout(g);
-        const ids = l.nodes.map(n => n.id);
-        assert.strictEqual(new Set(ids).size, ids.length, `duplicate ids: ${ids.join(', ')}`);
-        const badge = stationFor(l, 'prep');
-        assert.notStrictEqual(badge.id, `${NOTATION_STATION_ID_PREFIX}prep`);
-        assertEveryNodePlacedOnce(g);
+        assert.deepStrictEqual(at('Extra large cast-iron casserole dish'), at('Pan'));
     });
 
-    it('keeps the real node and the badge as two distinct nodes', () => {
-        const real = layout.nodes.filter(n => n.id === EVIL_ID);
-        assert.strictEqual(real.length, 1);
-        assert.notStrictEqual(real[0].role, 'station');
-        const badge = stationFor(layout, 'prep');
-        assert.notStrictEqual(badge.id, EVIL_ID);
-    });
-
-    it('leaves the real node s edges alone through layout AND re-anchor', () => {
-        const realEdgeOf = (l: Layout) =>
-            l.edges.find(e => e.sourceId === EVIL_ID && !e.synthetic)!;
-
-        const before = realEdgeOf(layout);
-        assert.strictEqual(before.targetId, 'consumer', 'fixture broken: expected the real edge');
-
-        // Same overlay the restore path performs, then the re-anchor.
-        const overlaid = {
-            ...layout,
-            nodes: layout.nodes.map(n => (n.role === 'station' ? n : { ...n, y: n.y + 300 })),
-        };
-        const after = realEdgeOf(reanchorNotationStations(overlaid));
-        assert.strictEqual(after.targetId, 'consumer', 'the real node s edge was re-pointed');
-        assert.strictEqual(after.id, before.id);
-        assert.notStrictEqual(after.synthetic, true);
-    });
-});
-
-// ── Leaf-only lanes ──────────────────────────────────────────────────────────
-describe('reanchorNotationStations on a leaf-only lane', () => {
-    // A lane holding only floating leaves has no spine item, so there is no
-    // stub edge and — before this fix — nothing for the badge to anchor to: it
-    // kept the pre-overlay pitch forever while its leaves moved.
-    //
-    // A leaf floats above the row of whatever CONSUMES it, so to keep leaves on
-    // their own lane's row they must be unconsumed — the real "garnishes the
-    // parser never wired up" case.
-    function leafOnlyGraph(): RecipeGraph {
-        return {
-            lanes: [
-                { id: 'pantry', label: 'Pantry', type: 'prep' },
-                { id: 'stove', label: 'Stovetop', type: 'cook' },
-            ],
-            nodes: [
-                { id: 'i-rice', laneId: 'pantry', type: 'ingredient', text: 'basmati rice', visualDescription: 'rice' },
-                { id: 'i-stock', laneId: 'pantry', type: 'ingredient', text: 'chicken stock', visualDescription: 'stock' },
-                { id: 'a-cook', laneId: 'stove', type: 'action', text: 'Boil the water in a pan', visualDescription: '' },
-            ],
-        };
-    }
-
-    it('has a lane with leaves and no spine item (fixture guard)', () => {
-        const l = calculateNotationLayout(leafOnlyGraph());
-        const pantry = l.nodes.filter(n => n.laneId === 'pantry' && !n.stray);
-        assert.ok(
-            pantry.some(n => n.role === 'leaf'),
-            'fixture drifted: the pantry lane should hold leaves',
-        );
-        assert.ok(
-            !pantry.some(n => n.role === 'verb' || n.role === 'state'),
-            'fixture drifted: the pantry lane should hold no spine item',
-        );
-    });
-
-    it('puts the badge back on its row using the leaf band', () => {
-        const fresh = calculateNotationLayout(leafOnlyGraph());
-        const SHIFT = 220;
-        const overlaid = {
-            ...fresh,
-            nodes: fresh.nodes.map(n => (n.role === 'station' ? n : { ...n, y: n.y + SHIFT })),
-        };
-        const badgeBefore = stationFor(overlaid, 'pantry');
-        const fixed = reanchorNotationStations(overlaid);
-        const badgeAfter = stationFor(fixed, 'pantry');
-
-        assert.strictEqual(
-            badgeAfter.y, badgeBefore.y + SHIFT,
-            'a leaf-only lane s badge must follow its row',
-        );
-        // …and it lands on the same spine line the fresh layout drew.
-        const freshBadge = stationFor(fresh, 'pantry');
-        assert.strictEqual(badgeAfter.y - SHIFT, freshBadge.y);
+    it('leaves no gap for a lane with nothing in it', () => {
+        const graph = buildGraph();
+        const before = calculateNotationLayout(graph).nodes;
+        graph.lanes.splice(1, 0, { id: 'empty', label: 'Empty', type: 'prep' });
+        assert.deepStrictEqual(calculateNotationLayout(graph).nodes, before);
     });
 });

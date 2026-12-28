@@ -37,8 +37,6 @@ import { calculateLayout, LayoutMode } from '../../lib/recipe-lanes/layout';
 import { calculateRepulsiveCurvesLayout } from '../../lib/recipe-lanes/layout-force';
 import {
     calculateNotationLayout,
-    reanchorNotationStations,
-    NOTATION_STATION_TYPE,
 } from '../../lib/recipe-lanes/layout-notation';
 import { getLeafNodeIds } from '../../lib/recipe-lanes/leaf-nodes';
 import { RecipeGraph } from '../../lib/recipe-lanes/types';
@@ -48,7 +46,6 @@ import LaneNode from './nodes/lane-node';
 import MicroNode from './nodes/micro-node';
 import TimelineNode from './nodes/timeline-node';
 import NotationVerbNode from './nodes/notation-verb-node';
-import NotationStationNode from './nodes/notation-station-node';
 import FloatingEdge from './edges/floating-edge';
 import TimelineEdge from './edges/timeline-edge';
 import NotationEdge from './edges/notation-edge';
@@ -99,7 +96,6 @@ const INITIAL_NODE_TYPES = {
     micro: MicroNode,
     'timeline-node': TimelineNode,
     'notation-verb': NotationVerbNode,
-    'notation-station': NotationStationNode,
 };
 
 const INITIAL_EDGE_TYPES = {
@@ -125,9 +121,8 @@ const FIT_PADDING = 0.1;
  * fitView padding in notation mode.
  *
  * ReactFlow fits the bounding box of the *measured node boxes*. Notation draws
- * a node's label, its duration/temperature chips and its station badge label
- * OUTSIDE that box (absolutely positioned, see notation-metrics.ts), so the
- * real ink is wider and taller than the box ReactFlow measures — and a 0.1 fit
+ * a node's label and its duration/temperature chips OUTSIDE that box
+ * (absolutely positioned, see notation-metrics.ts), so the real ink is wider and taller than the box ReactFlow measures — and a 0.1 fit
  * slices the outermost labels off the edge of the viewport. The extra padding
  * is the allowance for ink the fit cannot see.
  */
@@ -153,30 +148,6 @@ function effectiveTextPos(
     textPos: 'bottom' | 'top' | 'left' | 'right',
 ): 'bottom' | 'top' | 'left' | 'right' {
     return mode === 'notation' ? NOTATION_TEXT_POS : textPos;
-}
-
-/**
- * True for the render-only "spine stub" edge the notation layout draws from a
- * station badge to its row's first step.
- *
- * Reads the marker the LAYOUT set at the single place it mints that edge (see
- * NotationVisualEdge.synthetic), carried through into the RF edge's `data`.
- * Deriving it here instead — from an id prefix, or even from the source node's
- * type — is how this went wrong twice: recipe node ids are unconstrained
- * strings, so a real node called `notation-station-prep` matched, and its real
- * edges were dropped from the save.
- *
- * Every edge walker (ancestor selection, pivot drag, the physics sim, the save
- * path) must agree, or the "fixed" badge gets dragged/simulated away with
- * nothing to restore it.
- *
- * The two ancestor walks below are deliberately left inline in the component
- * rather than extracted into one function: hoisting them out changes what the
- * React Compiler lint can analyse in this file and surfaces two unrelated
- * pre-existing violations, which belong in their own PR.
- */
-function isSyntheticStationEdge(edge: { data?: { synthetic?: boolean } }): boolean {
-    return edge.data?.synthetic === true;
 }
 
 // Fire `diagram_interacted` at most once per recipe per page load, regardless
@@ -298,11 +269,7 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
         const getAncestors = (id: string, visited = new Set<string>()): string[] => {
             if (visited.has(id)) return [];
             visited.add(id);
-            // Skip the synthetic station stub: a station badge is not an
-            // ancestor of its row's first step (see isSyntheticStationEdge).
-            const incoming = edges.filter(
-                (e: any) => e.target === id && !isSyntheticStationEdge(e),
-            );
+            const incoming = edges.filter((e: any) => e.target === id);
             const parents = incoming.map((e: any) => e.source);
             return [...parents, ...parents.flatMap((p: any) => getAncestors(p, visited))];
         };
@@ -399,19 +366,10 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
                 layout = {
                     ...layout,
                     nodes: layout.nodes.map(n => {
-                        // Station badges are synthetic row anchors (not in
-                        // graph.nodes, not draggable) — never overlay them.
-                        if ((n as any).role === 'station') return n;
                         const saved = savedById.get(n.id);
                         return saved ? { ...n, x: saved.x, y: saved.y } : n;
                     }),
                 };
-                // …but a badge left on the freshly-computed row pitch while its
-                // row's real nodes jumped to saved ys is a DETACHED badge with a
-                // diagonal stub edge climbing to it — which is what every
-                // recipe saved before the dynamic row pitch would now render.
-                // Put each badge back on its row's actual line.
-                layout = reanchorNotationStations(layout);
             }
         } else if (canPreserve) {
             const safeMode = (['swimlanes', 'dagre', 'dagre-lr', 'timeline'].includes(mode as string)) ? (mode as LayoutMode) : 'dagre';
@@ -426,8 +384,8 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
 
         const newNodes: Node[] = [];
 
-        // Notation mode draws its own station badges instead of column/row
-        // background bands (LaneNode assumes vertical swimlanes) — skip lane nodes.
+        // Notation rows have no background bands (LaneNode assumes vertical
+        // swimlanes) — skip lane nodes.
         if (!isNotation) {
             layout.lanes.forEach(lane => {
                  newNodes.push({
@@ -456,9 +414,9 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
         const leafIds = getLeafNodeIds(graph);
         layout.nodes.forEach(n => {
              const originalNode = graph.nodes.find(gn => gn.id === n.id);
-             const role = (n as any).role as ('leaf' | 'verb' | 'state' | 'station' | undefined);
+             const role = (n as any).role as ('leaf' | 'verb' | 'state' | undefined);
              const nodeType = isNotation
-                 ? (role === 'station' ? NOTATION_STATION_TYPE : role === 'verb' ? 'notation-verb' : 'minimal')
+                 ? (role === 'verb' ? 'notation-verb' : 'minimal')
                  : (isTimeline ? 'timeline-node' : 'minimal');
              newNodes.push({
                  id: n.id,
@@ -483,15 +441,7 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
                  },
                  width: n.width,
                  height: n.height,
-                 // Station badges are synthetic row anchors (not in graph.nodes):
-                 // not draggable, not selectable, and not Backspace-deletable —
-                 // otherwise ReactFlow's default delete handling removes them
-                 // from local canvas state (looks like data loss) without going
-                 // through handleDeleteNode.
-                 draggable: !(isNotation && role === 'station'),
-                 ...(isNotation && role === 'station'
-                     ? { selectable: false, deletable: false, focusable: false }
-                     : {}),
+                 draggable: true,
              });
         });
 
@@ -509,10 +459,7 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
                     source: e.sourceId,
                     target: e.targetId,
                     type: 'notation',
-                    // Carry the layout's synthetic marker into RF edge data —
-                    // every consumer downstream (save path, edge walkers, the
-                    // physics sim) identifies the station stub by this alone.
-                    data: { kind: (e as any).kind, synthetic: (e as any).synthetic === true },
+                    data: { kind: (e as any).kind },
                     style: {},
                 };
             }
@@ -556,7 +503,7 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
         syncNodePositions(
             mode as string,
             newNodes
-                .filter((n: any) => n.type !== 'lane' && n.type !== NOTATION_STATION_TYPE)
+                .filter((n: any) => n.type !== 'lane')
                 .map((n: any) => ({ id: n.id, x: n.position.x, y: n.position.y })),
         );
 
@@ -657,13 +604,9 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
             // Detect full regeneration: if none of the incoming graph node IDs match
             // current ReactFlow nodes, the recipe was re-parsed with all-new IDs.
             // In that case, do a fresh layout rather than a no-op metadata patch.
-            // Synthetic notation station badges are RF-only (never in graph.nodes):
-            // they must be excluded here or hasRemovedNodes is permanently true in
-            // notation mode, re-running the from-scratch layout on EVERY graph tick
-            // (autosave echoes, icon writes …) and snapping user drags back.
             const currentRFNodeIds = new Set(
                 getNodes()
-                    .filter((n: any) => n.type !== 'lane' && n.type !== NOTATION_STATION_TYPE)
+                    .filter((n: any) => n.type !== 'lane')
                     .map((n: any) => n.id)
             );
             const incomingIds = graph.nodes.map(n => n.id);
@@ -794,7 +737,7 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
                 syncNodePositions(
                     mode as string,
                     getNodes()
-                        .filter((n: any) => n.type !== 'lane' && n.type !== NOTATION_STATION_TYPE)
+                        .filter((n: any) => n.type !== 'lane')
                         .map((n: any) => ({ id: n.id, x: n.position.x, y: n.position.y })),
                 );
             }
@@ -806,13 +749,8 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
         // so one undo restores the pre-physics arrangement.
         if (!wasLive) pushUndoSnapshot();
 
-        // Station badges are fixed row anchors, not bodies: the sim would
-        // scatter them and the stop-sync below (which skips notation-station on
-        // purpose, since they are not graph nodes) has nothing to restore them
-        // with. Their stub edges leave with them, or forceLink would resolve a
-        // source id that is no longer a simulation node.
         const d3Nodes = nodes
-            .filter((n: any) => n.type !== 'lane' && n.type !== NOTATION_STATION_TYPE)
+            .filter((n: any) => n.type !== 'lane')
             .map((n: any) => ({
                 id: n.id,
                 x: n.position.x,
@@ -822,7 +760,6 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
             }));
 
         const d3Links = edges
-            .filter((e: any) => !isSyntheticStationEdge(e))
             .map((e: any) => ({ source: e.source, target: e.target }));
 
         const sim = forceSimulation(d3Nodes as any)
@@ -917,24 +854,14 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
     const initPivotDrag = (node: Node) => {
         longPressTriggered.current = false; // Reset immediately
         const allNodes = getNodes();
-        // The synthetic station stub is not a real parent/child relationship:
-        // rotating a branch through it would move the (undraggable, un-restored)
-        // station badge off its row.
-        const outgoing = edges.find(
-            (e: any) => e.source === node.id && !isSyntheticStationEdge(e),
-        );
+        const outgoing = edges.find((e: any) => e.source === node.id);
         const child = outgoing ? allNodes.find((n: any) => n.id === outgoing.target) : null;
 
         if (child) {
-            // Same walk as selectBranch, and it must apply the same synthetic
-            // filter: a pivot rotation that pulled the station badge in would
-            // move a node that is not draggable and never gets restored.
             const getAncestors = (id: string, visited = new Set<string>()): string[] => {
                 if (visited.has(id)) return [];
                 visited.add(id);
-                const incoming = edges.filter(
-                    (e: any) => e.target === id && !isSyntheticStationEdge(e),
-                );
+                const incoming = edges.filter((e: any) => e.target === id);
                 const parents = incoming.map((e: any) => e.source);
                 return [...parents, ...parents.flatMap((p: any) => getAncestors(p, visited))];
             };
@@ -1051,7 +978,7 @@ const DiagramInner = memo(forwardRef<ReactFlowDiagramHandle, ReactFlowDiagramPro
         commitNodePositions(
             mode as string,
             getNodes()
-                .filter((n: any) => n.type !== 'lane' && n.type !== NOTATION_STATION_TYPE)
+                .filter((n: any) => n.type !== 'lane')
                 .map((n: any) => ({ id: n.id, x: n.position.x, y: n.position.y })),
         );
         if (isOwner) {

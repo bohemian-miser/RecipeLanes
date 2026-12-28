@@ -121,3 +121,24 @@ Changes from the old rules: `icon_queue` was `allow read, write: if true` — **
 2. **Thinking tokens are billed against `maxOutputTokens`.** On Gemini 2.5 a long internal "think" can consume the whole budget and truncate the answer. Classification into a fixed table needs none, so the call sets `thinkingConfig: { thinkingBudget: 0 }`, and a `MAX_TOKENS` finish is handled by **halving the batch** rather than retrying the identical over-long request.
 
 **Open taxonomy gap for the owner:** baking powder, baking soda and yeast have no home in the twelve categories and land in `other`. Needs a decision (new category / fold into `herbs_spices` / accept) before the full prod run.
+
+---
+
+## 2026-12-28 — Backgrounded mobile tabs lost a whole generation (#350)
+
+**Symptom from user feedback.** A recipe was submitted on a phone, the browser was backgrounded while it generated, and on returning "it failed". The report is in feedback doc `feedback/QoHLMCehiWbOMe5pcEbo`.
+
+**Why.** Recipe creation runs *entirely inside one server-action request* — `createVisualRecipeAction` does the LLM parse, the synchronous icon pre-population and the Firestore save before a single response goes back (`app/actions.ts` → `finalizeAndSaveRecipe`). A mobile browser that suspends or discards a backgrounded tab kills that request. Both actions catch their own errors and *resolve* with `{ error }`, so the only way the client's `await` rejects at all is a dead connection — and the page was rendering that rejection's raw message, i.e. the user saw "Failed to fetch". Worse, if the tab was discarded outright the `catch` never ran, so the page just remounted with no trace of the generation.
+
+**The important part: the server almost certainly finished.** The save at the end of `finalizeAndSaveRecipe` lands in `recipes/{id}` with nobody listening. We cannot *recover* that orphan today — the id is minted server-side (a client-supplied `currentId` is only honoured for a recipe that already exists and is yours), `claimTokenHash` is stamped for anonymous creates only, and nothing queries by it. Real resumption needs a server-side job record (a generation doc written *before* the LLM leg, which the client subscribes to by id). That is a genuine architecture change and deliberately **not** in this fix.
+
+**What this fix does** (`lib/recipe-lanes/generation-interruption.ts`, pure, Storage/EventTarget injected like `draft-persistence.ts`):
+- `watchBackgrounded(document)` latches whether the tab went hidden during the request, and `classifyGenerationFailure` splits `'interrupted'` (dead connection) from `'failed'` (the server answered with a reason). Backgrounding is decisive, because a server-side failure never rejects.
+- An interruption gets an explanation instead of the browser's wording — including the warning that **the recipe may have saved anyway**, so the user checks before paying for a second generation. A real failure still shows the server's own reason.
+- A `pending_generation` marker in localStorage is written before the request and cleared in the handler's `finally`, so a marker still present on the next mount means the page was torn down mid-generation; the notice is then shown once on remount (30-minute reporting window; the draft text is already restored by `draft-persistence`). `parse_failed` now carries a `backgrounded` dimension so the share of these is measurable.
+
+**Still open:** `adjustRecipeAction` (chat/incremental edits) has the same one-long-request exposure and is untouched here. The orphaned-recipe recovery above is the real follow-up.
+
+**Tests.** `recipe-lanes/tests/generation-interruption.test.ts` (pure tier, auto-discovered) — per-browser transport wording, `AbortError`, server-reported errors staying `'failed'`, backgrounding overriding the message, marker take-once / TTL / future-stamp / malformed-JSON handling, and the watcher's latch and listener teardown.
+
+**Run note (supersedes the 2026-07-27 entry above).** `agent-claim.mjs` still 401s in a cloud session because `GH_TOKEN` is a proxy-injected placeholder and Node's `fetch` ignores `HTTPS_PROXY` — but `api.github.com` **is** reachable through the proxy now, so the script works as `NODE_USE_ENV_PROXY=1 GITHUB_REPOSITORY=bohemian-miser/RecipeLanes node .github/scripts/agent-claim.mjs claim <n>` (Node 22's `EnvHttpProxyAgent`). No hand-staking needed; `gh api` and `curl` work for the same reason.

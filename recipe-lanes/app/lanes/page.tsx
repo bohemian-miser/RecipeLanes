@@ -44,6 +44,7 @@ import { track } from '@/lib/analytics';
 import { fileToRecipePhotoDataUrl } from '@/lib/recipe-lanes/image-client';
 import { loadDraft, saveDraft, commitDraftOnForge, clearBlankDraft } from '@/lib/recipe-lanes/draft-persistence';
 import { mintClaimToken, storeClaimToken, getClaimToken } from '@/lib/recipe-lanes/claim-token-client';
+import { INTERRUPTED_GENERATION_MESSAGE, clearPendingGeneration, generationFailureMessage, markGenerationStarted, takeInterruptedGeneration, watchBackgrounded } from '@/lib/recipe-lanes/generation-interruption';
 import { LoadingScreen, LoadingPhase } from '@/components/recipe-lanes/ui/loading-screen';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
@@ -206,6 +207,13 @@ function RecipeLanesContent() {
       const saved = loadDraft(localStorage, recipeId);
       if (saved && !recipeText) {
           setRecipeText(saved);
+      }
+      // Issue #350: a marker left behind means a generation was in flight when
+      // this page was torn down — a mobile browser discarding the backgrounded
+      // tab. The handler's `catch` never ran, so explain it here instead of
+      // remounting as if nothing had happened. Read-and-clear: shown once.
+      if (takeInterruptedGeneration(localStorage, Date.now())) {
+          setError(INTERRUPTED_GENERATION_MESSAGE);
       }
   // Mount-only: restore once for the id present at load time.
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -727,6 +735,11 @@ const handleVisualize = async () => {
         setStatus('parsing');
     }
 
+    // Issue #350: generation is one long request; a suspended mobile tab kills
+    // it. Watch for backgrounding so a rejection can be told apart from a real
+    // server error, and leave a marker in case the tab never comes back.
+    const watcher = watchBackgrounded(document);
+    markGenerationStarted(localStorage, Date.now(), 'text');
     try {
         // Use New Fast Path Action (new recipe, or large-rewrite fallback).
         // Anon creation (#151 follow-up): mint a claim token so the creator can
@@ -739,10 +752,16 @@ const handleVisualize = async () => {
         finalizeCreatedRecipe(res, recipeText, claimToken);
         track('parse_succeeded');
     } catch (e: any) {
-        console.error('Visualization failed:', e);
-        track('parse_failed');
-        setError(e.message);
+        const backgrounded = watcher.wasBackgrounded();
+        console.error('Visualization failed:', e, { backgrounded });
+        track('parse_failed', { backgrounded });
+        setError(generationFailureMessage(e, { backgrounded }));
         setStatus('error');
+    } finally {
+        // Reaching here at all means the page survived the request, so the
+        // marker has done its job whichever way the request went.
+        watcher.stop();
+        clearPendingGeneration(localStorage);
     }
   };
 
@@ -802,6 +821,9 @@ const handleVisualize = async () => {
     setGuestBannerDismissed(false);
     setInputExpanded(false);
 
+    // Issue #350: same backgrounded-tab exposure as the text flow above.
+    const watcher = watchBackgrounded(document);
+    markGenerationStarted(localStorage, Date.now(), 'photo');
     try {
         // Downscale + re-encode in the browser (issue #182): raw phone photos
         // are 4-12MB (often HEIC) and blow past the server-action body limit
@@ -816,10 +838,14 @@ const handleVisualize = async () => {
         finalizeCreatedRecipe(res, '📷 Recipe from photo', claimToken);
         track('parse_succeeded');
     } catch (err: any) {
-        console.error('Photo visualization failed:', err);
-        track('parse_failed');
-        setError(err.message);
+        const backgrounded = watcher.wasBackgrounded();
+        console.error('Photo visualization failed:', err, { backgrounded });
+        track('parse_failed', { backgrounded });
+        setError(generationFailureMessage(err, { backgrounded }));
         setStatus('error');
+    } finally {
+        watcher.stop();
+        clearPendingGeneration(localStorage);
     }
   };
 

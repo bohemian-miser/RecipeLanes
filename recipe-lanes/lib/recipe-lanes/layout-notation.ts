@@ -903,6 +903,13 @@ export function calculateNotationLayout(
 }
 
 /**
+ * Sub-pixel slack for the station re-anchor. Smaller than any move a reader
+ * could see, larger than the float error between two ways of computing the
+ * same clearance.
+ */
+const STATION_REANCHOR_EPSILON = 0.5;
+
+/**
  * Re-anchor every station badge onto its row's ACTUAL leftmost spine item.
  *
  * `calculateNotationLayout` is a from-scratch engine, so saved/dragged
@@ -916,8 +923,18 @@ export function calculateNotationLayout(
  * re-targets the stub at whatever is now leftmost (a drag can reorder a row).
  * On a fresh layout it is a no-op, so the overlay path and the fresh path stay
  * on one code path.
+ *
+ * Both axes move (issue #349). A badge pinned at the fixed STATION_X while its
+ * row was dragged leftwards is a badge the row runs THROUGH: it prints over
+ * whatever is now leftmost, and its stub edge doubles back right-to-left under
+ * the row. The badge is therefore also pulled left far enough to keep the same
+ * ink clearance a fresh row gets — never right, so a row left where the engine
+ * put it keeps the aligned left-hand badge column the fixed x exists for.
  */
-export function reanchorNotationStations(layout: NotationLayoutGraph): NotationLayoutGraph {
+export function reanchorNotationStations(
+  layout: NotationLayoutGraph,
+  metrics: LabelEstimator = defaultEstimator,
+): NotationLayoutGraph {
   const centerX = (n: NotationVisualNode) => n.x + n.width / 2;
 
   // Which lane each station badge belongs to, resolved from the NODE'S ROLE —
@@ -958,12 +975,34 @@ export function reanchorNotationStations(layout: NotationLayoutGraph): NotationL
   const spineYOf = (anchor: NotationVisualNode) =>
     anchor.y + (anchor.spineOffset ?? anchor.height / 2);
 
+  /**
+   * Half-width of the badge's own ink, read off the SAME helper the fresh
+   * layout reserves its row-start clearance with, so the two cannot drift.
+   */
+  const inkHalfWidth = (label: string) =>
+    notationStationInkRight(label, metrics) - NOTATION.STATION_X;
+
   const nodes = layout.nodes.map(n => {
     if (n.role !== 'station') return n;
     const anchor = anchorFor(n.laneId);
     if (!anchor) return n;
     const y = spineYOf(anchor) - n.height / 2;
-    return y === n.y ? n : { ...n, y };
+
+    // `Math.min` is the "never right" clamp: the clearance a fresh row has is
+    // already >= STATION_LABEL_GAP, so an undragged row leaves x untouched.
+    const label = isStationData(n.data) ? n.data.label : '';
+    const anchorInkLeft = centerX(anchor) - notationSpineHalfExtent(anchor, metrics);
+    const x = Math.min(
+      n.x,
+      anchorInkLeft - NOTATION.STATION_LABEL_GAP - inkHalfWidth(label) - n.width / 2,
+    );
+
+    // A fresh row clears the badge by EXACTLY the gap, and that clearance is
+    // recomputed here through a different chain of float ops — so sub-pixel
+    // noise must not count as a move, or the no-op above stops holding.
+    const movedX = n.x - x > STATION_REANCHOR_EPSILON;
+    if (y === n.y && !movedX) return n;
+    return { ...n, y, ...(movedX ? { x } : {}) };
   });
 
   const edges = layout.edges.map(e => {

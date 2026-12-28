@@ -975,6 +975,152 @@ describe('reanchorNotationStations', () => {
     });
 });
 
+// ── #349: the badge is "fixed on the left" only until the row moves ─────────
+// A badge pinned at STATION_X while its row is dragged leftwards is a badge
+// the row runs through — it prints over the node that is now leftmost and its
+// stub edge doubles back right-to-left. The re-anchor owns x as well as y.
+describe('reanchorNotationStations horizontal clearance (#349)', () => {
+    const graph = buildTortureGraph();
+
+    // The clearance a fresh row is built with: the badge's whole ink (circle
+    // or capped label, whichever is wider) plus STATION_LABEL_GAP, measured
+    // against the leftmost item's ink — not its box.
+    const inkLeftOf = (n: NotationVisualNode) => centerX(n) - notationSpineHalfExtent(n);
+    const leftmostSpineItem = (layout: Layout, laneId: string) =>
+        layout.nodes
+            .filter(n => n.laneId === laneId && !n.stray && (n.role === 'verb' || n.role === 'state'))
+            .sort((a, b) => centerX(a) - centerX(b))[0];
+
+    /** The overlay a leftward drag produces: one real node moved, badge pinned. */
+    const dragLeft = (layout: Layout, nodeId: string, toX: number): Layout => ({
+        ...layout,
+        nodes: layout.nodes.map(n => (n.id === nodeId ? { ...n, x: toX } : n)),
+    });
+
+    it('pulls a badge left of a row dragged under it, keeping the row-start gap', () => {
+        const fresh = calculateNotationLayout(graph);
+        const dragged = leftmostSpineItem(fresh, 'stove');
+        const moved = dragLeft(fresh, dragged.id, -420);
+
+        const pinned = stationFor(moved, 'stove');
+        const reanchored = reanchorNotationStations(moved);
+        const fixed = stationFor(reanchored, 'stove');
+        const draggedNow = reanchored.nodes.find(n => n.id === dragged.id)!;
+
+        // Precondition: pinned at STATION_X the badge really is stranded to the
+        // RIGHT of its own row — the bug this test is about.
+        assert.ok(centerX(pinned) > centerX(draggedNow), 'fixture does not reproduce the overlap');
+
+        assert.ok(centerX(fixed) < centerX(draggedNow), 'badge is still right of its row');
+        assert.ok(
+            occupiedBox(fixed).x2 <= inkLeftOf(draggedNow) - NOTATION.STATION_LABEL_GAP + EPS,
+            `badge ink (right edge ${occupiedBox(fixed).x2}) does not clear the row's leftmost ` +
+            `item (ink left ${inkLeftOf(draggedNow)}) by STATION_LABEL_GAP`,
+        );
+    });
+
+    it('stops the badge printing over the node that a drag made leftmost', () => {
+        const fresh = calculateNotationLayout(graph);
+        const dragged = leftmostSpineItem(fresh, 'prep');
+        // Straight onto the badge column.
+        const moved = dragLeft(fresh, dragged.id, NOTATION.STATION_X - 20);
+
+        assert.ok(
+            overlaps(occupiedBox(stationFor(moved, 'prep')), occupiedBox(
+                moved.nodes.find(n => n.id === dragged.id)!,
+            )),
+            'fixture does not reproduce the overlap',
+        );
+
+        const fixed = reanchorNotationStations(moved);
+        assert.ok(
+            !overlaps(occupiedBox(stationFor(fixed, 'prep')), occupiedBox(
+                fixed.nodes.find(n => n.id === dragged.id)!,
+            )),
+            'badge still overlaps the node a drag put on its column',
+        );
+    });
+
+    it('keeps every stub edge running left-to-right after a leftward drag', () => {
+        const fresh = calculateNotationLayout(graph);
+        // Every lane's leftmost step dragged into (or past) the badge column.
+        let moved: Layout = fresh;
+        graph.lanes.forEach((lane, i) => {
+            const item = leftmostSpineItem(moved, lane.id);
+            moved = dragLeft(moved, item.id, -60 * (i + 1));
+        });
+
+        const fixed = reanchorNotationStations(moved);
+        for (const lane of graph.lanes) {
+            const stub = stubFor(fixed, lane.id)!;
+            const badge = fixed.nodes.find(n => n.id === stub.sourceId)!;
+            const target = fixed.nodes.find(n => n.id === stub.targetId)!;
+            assert.ok(
+                centerX(badge) < centerX(target),
+                `${lane.id}: stub edge doubles back (badge ${centerX(badge)} >= target ${centerX(target)})`,
+            );
+        }
+    });
+
+    it('reserves a long station label, not just the badge circle', () => {
+        const longLabel = 'Enormous cast iron skillet station';
+        const base = calculateNotationLayout({
+            lanes: [{ id: 'l', label: longLabel, type: 'cook' }],
+            nodes: [
+                { id: 'a', laneId: 'l', type: 'action', text: 'Boil it', visualDescription: '' },
+            ],
+        });
+        const moved = dragLeft(base, 'a', -300);
+        const fixed = reanchorNotationStations(moved);
+        const badge = stationFor(fixed, 'l');
+        const a = fixed.nodes.find(n => n.id === 'a')!;
+
+        // The label is capped, so this is the capped width — the same number
+        // the fresh layout reserves through notationStationInkRight.
+        const inkHalf = notationStationInkRight(longLabel) - NOTATION.STATION_X;
+        assert.ok(inkHalf > NOTATION.STATION_SIZE / 2, 'fixture label is not wider than the circle');
+        assert.ok(
+            centerX(badge) + inkHalf <= inkLeftOf(a) - NOTATION.STATION_LABEL_GAP + EPS,
+            'a long station name is not cleared of the row it labels',
+        );
+    });
+
+    it('never pushes a badge right of its column when a row is dragged away', () => {
+        const fresh = calculateNotationLayout(graph);
+        const before = stationFor(fresh, 'oven');
+        // Drag the whole oven row far to the right: the badge column is what
+        // lines the rows up, so the badge must stay put.
+        const moved = {
+            ...fresh,
+            nodes: fresh.nodes.map(n => (n.laneId === 'oven' && n.role !== 'station'
+                ? { ...n, x: n.x + 1200 }
+                : n)),
+        };
+
+        const fixed = stationFor(reanchorNotationStations(moved), 'oven');
+        assert.strictEqual(fixed.x, before.x);
+    });
+
+    it('leaves x alone on a layout whose rows were never dragged', () => {
+        // Guards the no-op the restore path depends on: the fresh clearance is
+        // recomputed here through different float ops, and sub-pixel drift
+        // would shift every badge on every reload.
+        const fresh = calculateNotationLayout(graph);
+        const shifted = {
+            ...fresh,
+            nodes: fresh.nodes.map(n => (n.role === 'station' ? n : { ...n, y: n.y + 260 })),
+        };
+        const fixed = reanchorNotationStations(shifted);
+        for (const lane of graph.lanes) {
+            assert.strictEqual(
+                stationFor(fixed, lane.id).x,
+                stationFor(fresh, lane.id).x,
+                `${lane.id}: badge x drifted on a row that only moved vertically`,
+            );
+        }
+    });
+});
+
 describe('notation station spine stub', () => {
     const graph = buildTortureGraph();
     const layout = calculateNotationLayout(graph);

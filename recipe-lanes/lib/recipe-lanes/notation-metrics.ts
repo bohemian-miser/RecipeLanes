@@ -66,14 +66,6 @@
  * │    · notation-only `whitespace-nowrap` on them is what makes the          │
  * │      one-line-per-chip reserve above TRUE                                 │
  * │                                                                            │
- * │  components/recipe-lanes/nodes/notation-station-node.tsx                  │
- * │    · `const SIZE`                    → STATION_BADGE_SIZE                 │
- * │    · label div `top: SIZE + 4`       → STATION_LABEL_TOP_OFFSET           │
- * │    · label div `fontSize`            → STATION_LABEL_FONT_PX              │
- * │    · label div `maxWidth` + ellipsis → STATION_LABEL_MAX_WIDTH            │
- * │    · label div uppercase + tracking  → STATION_UPPERCASE_WIDTH_FACTOR     │
- * │    (this component IMPORTS all of the above — it keeps no local copies)   │
- * │                                                                            │
  * │  components/recipe-lanes/nodes/minimal-node-modern.tsx has BIGGER         │
  * │  geometry (80/120px containers, a ~144px left-hand text bubble for        │
  * │  actions) that this file does NOT model. Notation therefore forces the    │
@@ -183,9 +175,9 @@ export const VERB_BELOW_SPINE_EXTENT =
  *    straight through that row's verb labels and duration chips;
  *  - it must not exceed that row's below-spine extent plus
  *    `NOTATION.ROW_BREATHING` (30), or the run drops into the NEXT row's leaf
- *    icons. The shallowest a row's below-extent ever gets is a short verb with
- *    no chip (~42px, set by the station label), which still leaves the channel
- *    inside the guaranteed gap at this depth.
+ *    icons. A row of short verbs with no
+ *    chip has less ink than that, so the layout floors every row's
+ *    below-extent to keep the channel inside the guaranteed gap.
  * Landing exactly on the verb extent is deliberate: erring shallow clips the
  * bottom border of a duration chip (cosmetic), erring deep ploughs through the
  * next row's ingredient icons (not).
@@ -194,40 +186,6 @@ export const VERB_BELOW_SPINE_EXTENT =
  * minimisation, and two cross edges spanning the same row pair share a line.
  */
 export const CROSS_EDGE_CHANNEL_OFFSET = VERB_BELOW_SPINE_EXTENT;
-
-// ── Station badges (notation-station-node.tsx) ──────────────────────────────
-/** Badge circle diameter (`SIZE` in notation-station-node.tsx). */
-export const STATION_BADGE_SIZE = 52;
-export const STATION_LABEL_FONT_PX = 10;
-/** Label top offset from the badge box top (`top: SIZE + 4`). */
-export const STATION_LABEL_TOP_OFFSET = STATION_BADGE_SIZE + 4;
-/**
- * Station labels render `text-transform: uppercase` with `letter-spacing:
- * 0.04em`, both of which widen the average advance well past the lowercase
- * 0.6 factor. Applied as a multiplier on the generic estimate so the injected
- * estimator stays role-agnostic.
- */
-export const STATION_UPPERCASE_WIDTH_FACTOR = 1.25;
-/**
- * Hard cap on a station label's rendered width. The label is `nowrap`, so
- * without a cap a long station name has UNBOUNDED ink reaching right into the
- * first spine item. The component enforces the same cap with an ellipsis (plus
- * a `title` tooltip), so the estimate below is a bound and not a guess.
- */
-export const STATION_LABEL_MAX_WIDTH = 120;
-
-/**
- * Station-label extent: single line, uppercase-corrected, capped.
- * Used both for the label box and for the per-lane "first spine item must
- * clear the badge label" constraint.
- */
-export function estimateStationLabel(label: string, metrics: LabelEstimator): LabelMetrics {
-  const est = metrics(label ?? '', STATION_LABEL_FONT_PX, Number.MAX_SAFE_INTEGER, 1);
-  return {
-    ...est,
-    width: Math.min(STATION_LABEL_MAX_WIDTH, est.width * STATION_UPPERCASE_WIDTH_FACTOR),
-  };
-}
 
 /**
  * Inline style that makes a rendered label actually stop at `lines` lines.

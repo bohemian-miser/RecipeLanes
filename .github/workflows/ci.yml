@@ -188,7 +188,15 @@ jobs:
           GEMINI_API_KEY: "mock-key"
 
   e2e:
-    runs-on: ubuntu-latest
+    # PINNED, do not put back to ubuntu-latest without checking Playwright's
+    # supported-OS list first. `ubuntu-latest` rolled to Ubuntu 26.04 on
+    # 2026-12-27/28 and Playwright 1.58.2 has no entry for ubuntu26.04-x64, so
+    # `playwright install --with-deps` hard-fails ("Playwright does not support
+    # chromium on ubuntu26.04-x64") before a single spec runs. The roll also
+    # changed the implicit OS component of the actions/cache key below, which
+    # is what forced that install path instead of the cached one. Unpin once
+    # Playwright supports 26.04 (and bump the cache key with the upgrade).
+    runs-on: ubuntu-24.04
     needs: [changes, fast-checks]
 
     steps:

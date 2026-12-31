@@ -41,15 +41,14 @@ test.describe('Issue #268 — notation mode layout persistence', () => {
         await layoutSelect.selectOption('notation');
         await wait_for_graph(page);
 
-        // ── 2. Drag a real (non-station) node 250px away ──────────────────────
-        // Station badges are synthetic and not draggable targets for this test.
+        // ── 2. Drag a node 250px away ────────────────────────────────────
         // Resolve the node id FIRST, then pin an id-based locator for every
         // read and the drag: hasText is a case-insensitive substring match, so
         // 'Eggs' hits both the "2 Eggs" leaf and the "Whisk eggs with sugar"
         // verb, and .first() re-resolves by DOM order — which changes after a
         // drag (nodes re-sort by Y for the painter's algorithm).
         const picked = page
-            .locator('.react-flow__node:not(.react-flow__node-notation-station)')
+            .locator('.react-flow__node')
             .filter({ hasText: 'Eggs' })
             .first();
         await expect(picked).toBeVisible({ timeout: 10000 });
@@ -117,7 +116,7 @@ test.describe('Issue #268 — notation mode layout persistence', () => {
         // verb, and .first() re-resolves by DOM order — which changes after a
         // drag (nodes re-sort by Y for the painter's algorithm).
         const picked = page
-            .locator('.react-flow__node:not(.react-flow__node-notation-station)')
+            .locator('.react-flow__node')
             .filter({ hasText: 'Eggs' })
             .first();
         await expect(picked).toBeVisible({ timeout: 10000 });

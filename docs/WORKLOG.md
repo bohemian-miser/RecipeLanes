@@ -129,3 +129,15 @@ Changes from the old rules: `icon_queue` was `allow read, write: if true` — **
 **⚠️ INCIDENT — green runs that triaged nothing.** From 2026-11-06, 50 of 51 *Feedback Triage* runs died on the Gemini call with `402: Your prepayment credits are depleted`, yet GitHub showed each one as a success. (The other, 12-25, failed in `npm ci` and did go red.) No report is lost: a doc is only marked `triage` once handled, so the backlog is still in Firestore and is picked up by the first run after the credit is topped up.
 
 **Root cause of the silence.** The step was `gemini … | tee log` under GitHub's default `bash -e`, which has no `pipefail`, so the step reported `tee`'s exit code. The issue solver and comment responder had the same line. All three now `set -o pipefail`, so an empty balance or a bad key turns the run red.
+
+---
+
+## 2026-12-28 — CI: `ubuntu-latest` rolled to 26.04 and broke every PR's `e2e`
+
+**What broke.** Overnight, GitHub's `ubuntu-latest` label rolled to **Ubuntu 26.04** (runner image `ubuntu-26.04`, version `20261214.36.1`). The `e2e` job died at `npx playwright install --with-deps` with `ERROR: Playwright does not support chromium on ubuntu26.04-x64` — **before a single spec ran**, so the failure looks like a test failure in the checks list but no test ever executed. PR #348's `e2e` passed at 2026-12-27T14:11Z; PR #352's failed at 2026-12-28T03:36Z, which brackets the roll.
+
+**Two things had to coincide.** Playwright 1.58.2 has no supported-OS entry for `ubuntu26.04-x64`, *and* `actions/cache` folds the runner OS into its key, so the static `playwright-1.58.2` browser cache missed on the new image. The cache miss is what routed the job down the `install --with-deps` branch instead of the cached `install-deps` branch — i.e. the pre-warmed browsers that would have papered over the unsupported OS were suddenly unreachable. Either alone would have been survivable.
+
+**Fix (#353).** Pin the `e2e` job to `runs-on: ubuntu-24.04` with a comment saying why and what has to be true before unpinning. Deliberately *not* an `ubuntu-latest` → Playwright upgrade: a browser-version bump under a suite this size is its own change with its own blast radius, and the cache key would need bumping with it.
+
+**Worth remembering.** A floating runner label is an untracked dependency — `ubuntu-latest` changes under you with no commit, no PR and no notice, and the first symptom is a red check on somebody's unrelated feature branch. The autonomous worker that hit this (issue #349 / PR #352) correctly refused to call it its own regression: the diff was one pure layout function, the log never mentioned the feature, and the one permitted re-run reproduced it identically in under a minute. That re-run is what separated "image roll" from "gradual rollout flake" — worth doing before blaming the environment.

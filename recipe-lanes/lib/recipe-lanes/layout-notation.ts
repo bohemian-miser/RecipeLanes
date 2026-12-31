@@ -45,10 +45,9 @@
  *        `max(prevX + gap(prev, this), max over spine inputs (x_input + MIN_EDGE_DX))`
  *     where `gap` is derived from the two items' estimated clamped label
  *     widths. Processing runs in global depth order so input x's are always
- *     resolved first. This is longest-path compaction: no dead space, no
- *     orphaned station badges, and no same-depth tie-break collisions. A row's
- *     first item additionally clears its own station badge's ink, so a long
- *     station name cannot print through it at the fixed ROW_START_X.
+ *     resolved first. This is longest-path compaction: no dead space and no
+ *     same-depth tie-break collisions. Every row starts at ROW_START_X unless
+ *     an upstream step in another lane pushes it right.
  *  2. FLOATING LEAVES get one row per lane (no stagger). Desired centre is the
  *     consumer's x; a greedy interval sweep resolves collisions and each
  *     pushed run is re-centred by half its overflow.
@@ -59,8 +58,7 @@
  *
  * Every "bound" above is a bound only because the components actually clamp:
  * verb labels to VERB_LABEL_MAX_LINES and leaf/state labels to
- * LEAF_LABEL_MAX_LINES (in notation only), station labels to
- * STATION_LABEL_MAX_WIDTH with an ellipsis. Reserve-by-estimate and
+ * LEAF_LABEL_MAX_LINES (in notation only). Reserve-by-estimate and
  * clamp-on-render are one mechanism — loosening either side alone reintroduces
  * bleed.
  *
@@ -69,12 +67,12 @@
  * inputs) keeps cross-lane edges readable without the shared column.
  */
 
-import type { RecipeGraph, RecipeNode, Lane } from './types';
+import type { RecipeGraph, RecipeNode } from './types';
 import { getLeafNodeIds } from './leaf-nodes';
 import { classifyVerb } from './verbs';
 import {
+  CROSS_EDGE_CHANNEL_OFFSET,
   defaultEstimator,
-  estimateStationLabel,
   type LabelEstimator,
   LEAF_LABEL_MAX_LINES,
   MINIMAL_CHIP_FONT_PX,
@@ -84,9 +82,6 @@ import {
   MINIMAL_LABEL_FONT_PX,
   MINIMAL_LABEL_SIDE_PADDING,
   minimalLabelTopOffset,
-  STATION_BADGE_SIZE,
-  STATION_LABEL_FONT_PX,
-  STATION_LABEL_TOP_OFFSET,
   VERB_CHIP_HEIGHT,
   VERB_CHIP_PADDING_X,
   VERB_GLYPH_SIZE,
@@ -95,24 +90,17 @@ import {
   VERB_LABEL_TOP_OFFSET,
   VERB_LABEL_WIDTH,
   VERB_LABEL_FONT_PX,
-  LABEL_LINE_HEIGHT,
 } from './notation-metrics';
 
 export const NOTATION = {
-  /** x of the station badge (row anchor). */
-  STATION_X: 70,
-  /** x a row's first spine item starts at, unless its station label pushes it right. */
+  /** x a row's first spine item starts at. */
   ROW_START_X: 200,
-  /** Clear space demanded between a station badge's ink and its row's first item. */
-  STATION_LABEL_GAP: 16,
   /** Top margin before the first row's ink. */
   MARGIN_TOP: 120,
   /** Layout margin around the computed bounds. */
   MARGIN: 80,
 
-  /** Badge circle diameter — the components' own constant, not a second copy. */
-  STATION_SIZE: STATION_BADGE_SIZE,
-  /** Verb glyph circle diameter — likewise. */
+  /** Verb glyph circle diameter — the components' own constant, not a second copy. */
   VERB_SIZE: VERB_GLYPH_SIZE,
 
   /**
@@ -142,41 +130,8 @@ export const NOTATION = {
   STRAY_GAP: 30,
 } as const;
 
-export type NotationNodeRole = 'leaf' | 'verb' | 'state' | 'station';
+export type NotationNodeRole = 'leaf' | 'verb' | 'state';
 export type NotationEdgeKind = 'spine' | 'drop' | 'cross';
-
-/**
- * ReactFlow node type the station badge renders as. Exported so the renderer
- * and the save path share ONE literal — see `NotationVisualEdge.synthetic` for
- * why identifying synthetic canvas furniture by string shape is a trap.
- */
-export const NOTATION_STATION_TYPE = 'notation-station';
-
-/**
- * Id prefix for the synthetic per-lane station badge pseudo-nodes.
- *
- * `§` is deliberate: recipe node ids come from the LLM (`z.string()` in
- * parser.ts — unconstrained) and from hand-edited JSON, so no character is
- * *impossible*, but one outside the model's slug vocabulary makes an accidental
- * clash vanishingly unlikely. `stationNodeId` below turns "unlikely" into
- * "guaranteed" by renaming on collision, because an id collision here is not a
- * cosmetic bug: two layout nodes share an id, ReactFlow renders one, and the
- * real node vanishes from the save.
- *
- * NOTHING may identify a station badge by testing this prefix. The id shape is
- * an implementation detail of the minting site; consumers use the node's
- * `role` (in layout space), its RF `type`, or an edge's `synthetic` flag.
- */
-export const NOTATION_STATION_ID_PREFIX = '§notation-station-';
-
-/** Synthetic data payload for station badge pseudo-nodes (not in graph.nodes). */
-export interface NotationStationData {
-  isStation: true;
-  laneId: string;
-  label: string;
-  laneType: Lane['type'];
-  glyph: string;
-}
 
 export interface NotationVisualNode {
   id: string;
@@ -187,26 +142,19 @@ export interface NotationVisualNode {
   height: number;
   laneId: string;
   /**
-   * Distance from this node's box top DOWN to its row's spine line, as the
-   * layout placed it (`height / 2` for a spine item, the lane's whole
-   * above-spine extent for a floating leaf; absent on stations and strays,
-   * which belong to no row).
-   *
-   * Recorded because the restore overlay (issue #268) moves real nodes to
-   * saved ys but not the synthetic badges, and putting a badge back on its row
-   * afterwards needs to recover the row's line from whatever node is left —
-   * including a lane that holds nothing but leaves.
+   * Distance from this node's box top DOWN to its row's spine line
+   * (`height / 2` for a spine item, the lane's whole above-spine extent for a
+   * floating leaf; absent on strays, which belong to no row).
    */
   spineOffset?: number;
   /**
    * True for "lost and found" nodes parked below the last row because no
    * declared lane could hold them. They are NOT part of any lane's spine, so
-   * anything reasoning about a row (station anchoring, row extents) must skip
-   * them even when their `laneId` happens to name a real lane.
+   * anything reasoning about a row must skip them even when their `laneId`
+   * happens to name a real lane.
    */
   stray?: true;
-  /** Real RecipeNode data for leaf/verb/state nodes; synthetic payload for stations. */
-  data: RecipeNode | NotationStationData;
+  data: RecipeNode;
 }
 
 export interface NotationVisualEdge {
@@ -214,20 +162,6 @@ export interface NotationVisualEdge {
   sourceId: string;
   targetId: string;
   kind: NotationEdgeKind;
-  /**
-   * Canvas furniture, not a recipe relationship: the station→first-step spine
-   * stub. Set at the ONE place that mints it and carried into the ReactFlow
-   * edge's `data`, because every consumer that walks rendered edges has to skip
-   * it — `buildGraphForSave` derives node `inputs` from them (persisting one
-   * would write a dangling reference), and the edge walkers would treat the
-   * undraggable badge as a branch member.
-   *
-   * This flag exists so no consumer has to infer "syntheticness" from an id
-   * prefix. A real recipe node may legitimately be called
-   * `notation-station-prep`, and pattern-matching ids silently corrupted its
-   * edges.
-   */
-  synthetic?: true;
 }
 
 export interface NotationVisualLane {
@@ -253,32 +187,6 @@ export interface NotationBox {
   y: number;
   width: number;
   height: number;
-}
-
-const STATION_GLYPH: Record<Lane['type'], string> = {
-  prep: '🔪',
-  cook: '🍳',
-  serve: '🍽️',
-};
-
-/**
- * Mint the id for a lane's station badge, guaranteed not to collide with any
- * real node id in this graph.
- *
- * The prefix alone is only *probably* unique (see NOTATION_STATION_ID_PREFIX:
- * recipe ids are unconstrained strings). A collision is severe — two layout
- * nodes with one id means ReactFlow drops one, and since `buildGraphForSave`
- * intersects `graph.nodes` with the RENDERED nodes, the real node is then
- * deleted from the recipe on the next save. So widen until it is unique.
- */
-function stationNodeId(laneId: string, takenIds: ReadonlySet<string>): string {
-  let id = `${NOTATION_STATION_ID_PREFIX}${laneId}`;
-  while (takenIds.has(id)) id = `${id}§`;
-  return id;
-}
-
-function isStationData(data: RecipeNode | NotationStationData): data is NotationStationData {
-  return (data as NotationStationData).isStation === true;
 }
 
 /**
@@ -370,7 +278,7 @@ function verbChipWidth(node: RecipeNode, metrics: LabelEstimator): number {
  * the node ("1 hour 30 minutes" under a three-letter verb).
  */
 function nodeInkWidth(node: NotationVisualNode, metrics: LabelEstimator): number {
-  const data = node.data as RecipeNode;
+  const data = node.data;
   if (node.role === 'verb') {
     const label = metrics(data.text ?? '', VERB_LABEL_FONT_PX, VERB_LABEL_WIDTH, VERB_LABEL_MAX_LINES);
     return Math.max(label.width, verbChipWidth(data, metrics));
@@ -419,18 +327,7 @@ export function notationLabelBox(
 ): NotationBox {
   const cx = node.x + node.width / 2;
 
-  if (node.role === 'station') {
-    const label = isStationData(node.data) ? node.data.label : '';
-    const est = estimateStationLabel(label, metrics);
-    return {
-      x: cx - est.width / 2,
-      y: node.y + STATION_LABEL_TOP_OFFSET,
-      width: est.width,
-      height: est.height,
-    };
-  }
-
-  const data = node.data as RecipeNode;
+  const data = node.data;
 
   if (node.role === 'verb') {
     const lines = maxLines ?? VERB_LABEL_MAX_LINES;
@@ -476,20 +373,6 @@ export function notationSpineHalfExtent(
   metrics: LabelEstimator = defaultEstimator,
 ): number {
   return Math.max(node.width, nodeInkWidth(node, metrics)) / 2;
-}
-
-/**
- * Right edge of a lane's station badge ink — the badge circle or its (capped,
- * uppercase-corrected) label, whichever is wider, centred on STATION_X.
- * The row's first spine item must clear this, or a long station name prints
- * straight through it at the fixed ROW_START_X.
- */
-export function notationStationInkRight(
-  label: string,
-  metrics: LabelEstimator = defaultEstimator,
-): number {
-  const labelWidth = estimateStationLabel(label, metrics).width;
-  return NOTATION.STATION_X + Math.max(NOTATION.STATION_SIZE, labelWidth) / 2;
 }
 
 /** Ink extent of a spine item above and below its row's spine line. */
@@ -573,14 +456,6 @@ export function calculateNotationLayout(
   // applied in a single pass — no iteration, no solver.
   const placementOrder = [...allSpineItems].sort(spineOrder);
 
-  // A row's first item must clear its own station badge's ink (badge circle or
-  // uppercase label, whichever is wider) — ROW_START_X alone is not enough for
-  // a lane with a long name.
-  const laneStartX = new Map<string, number>();
-  for (const lane of laneOrder) {
-    laneStartX.set(lane.id, notationStationInkRight(lane.label, metrics) + NOTATION.STATION_LABEL_GAP);
-  }
-
   const spineX = new Map<string, number>();
   const laneCursor = new Map<string, NotationVisualNode>(); // last placed item per lane
 
@@ -588,12 +463,7 @@ export function calculateNotationLayout(
     const prev = laneCursor.get(item.laneId);
     let x: number;
     if (!prev) {
-      // laneStartX has an entry for every declared lane, and spine items are
-      // only ever built per declared lane — assert rather than fall back.
-      x = Math.max(
-        NOTATION.ROW_START_X,
-        laneStartX.get(item.laneId)! + notationSpineHalfExtent(item, metrics),
-      );
+      x = NOTATION.ROW_START_X;
     } else {
       const gap = Math.max(
         NOTATION.MIN_ACTION_GAP,
@@ -601,7 +471,7 @@ export function calculateNotationLayout(
       );
       x = (spineX.get(prev.id) ?? NOTATION.ROW_START_X) + gap;
     }
-    for (const inputId of (item.data as RecipeNode).inputs ?? []) {
+    for (const inputId of item.data.inputs ?? []) {
       const inputX = spineX.get(inputId);
       if (inputX !== undefined) x = Math.max(x, inputX + NOTATION.MIN_EDGE_DX);
     }
@@ -705,16 +575,18 @@ export function calculateNotationLayout(
   // real y is folded in afterwards.
   const aboveExtent = new Map<string, number>();
   const belowExtent = new Map<string, number>();
-  const stationAbove = NOTATION.STATION_SIZE / 2;
-  const stationBelow =
-    NOTATION.STATION_SIZE / 2 +
-    (STATION_LABEL_TOP_OFFSET - NOTATION.STATION_SIZE) +
-    STATION_LABEL_FONT_PX * LABEL_LINE_HEIGHT;
+  // Below the spine every row keeps at least the depth of a cross edge's
+  // horizontal channel, less the breathing room under it — or a row of short
+  // verbs would let that channel run through the next row's leaf icons.
+  const minBelow = CROSS_EDGE_CHANNEL_OFFSET - NOTATION.ROW_BREATHING;
 
-  for (const lane of laneOrder) {
+  // A lane with nothing in it draws nothing, so it gets no row.
+  const rows = laneOrder.filter(l => spineByLane.get(l.id)?.length || leavesByRow.has(l.id));
+
+  for (const lane of rows) {
     const spine = spineByLane.get(lane.id) ?? [];
-    let above = stationAbove;
-    let below = stationBelow;
+    let above = 0;
+    let below = minBelow;
     for (const item of spine) {
       // Place the item's box relative to a spine at y = 0 to measure it.
       item.y = -item.height / 2;
@@ -735,18 +607,18 @@ export function calculateNotationLayout(
     belowExtent.set(lane.id, below);
   }
 
-  // INVARIANT from here down: every lane in `laneOrder` has an entry in
+  // INVARIANT from here down: every lane in `rows` has an entry in
   // aboveExtent / belowExtent / rowYByLane (the loop above just wrote all
-  // three), and every id reaching `rowY` is a declared lane — spine items are
-  // built per lane, and leaf placements skip rows that are not declared lanes.
+  // three), and every id reaching `rowY` is one of them — a lane with a
+  // spine item or a leaf is in `rows` by definition.
   // The lookups below therefore assert rather than substitute a plausible
   // fallback: a miss is a bug in this function, and silently laying the row out
   // at MARGIN_TOP would hide it behind a merely-odd-looking canvas.
   const rowYByLane = new Map<string, number>();
   let cursorY: number = NOTATION.MARGIN_TOP;
-  laneOrder.forEach((lane, i) => {
+  rows.forEach((lane, i) => {
     if (i > 0) {
-      cursorY += belowExtent.get(laneOrder[i - 1].id)! + NOTATION.ROW_BREATHING;
+      cursorY += belowExtent.get(rows[i - 1].id)! + NOTATION.ROW_BREATHING;
     }
     const y = cursorY + aboveExtent.get(lane.id)!;
     rowYByLane.set(lane.id, y);
@@ -755,35 +627,11 @@ export function calculateNotationLayout(
 
   const rowY = (laneId: string): number => rowYByLane.get(laneId)!;
 
-  // ── 4. Emit stations, spine items and leaves at their final y ─────────────
-  // Station ids are minted against the real node ids so a recipe node called
-  // `§notation-station-<laneId>` cannot collide with the badge (finding: a
-  // duplicate id makes ReactFlow drop one node, and the save then deletes it).
-  const realNodeIds = new Set(graph.nodes.map(n => n.id));
-  const stationIdByLane = new Map<string, string>();
-
-  for (const lane of laneOrder) {
+  // ── 4. Emit spine items and leaves at their final y ───────────────────────
+  for (const lane of rows) {
     const y = rowY(lane.id);
     const above = aboveExtent.get(lane.id)!;
     const below = belowExtent.get(lane.id)!;
-    const stationId = stationNodeId(lane.id, realNodeIds);
-    stationIdByLane.set(lane.id, stationId);
-    nodes.push({
-      id: stationId,
-      role: 'station',
-      x: NOTATION.STATION_X - NOTATION.STATION_SIZE / 2,
-      y: y - NOTATION.STATION_SIZE / 2,
-      width: NOTATION.STATION_SIZE,
-      height: NOTATION.STATION_SIZE,
-      laneId: lane.id,
-      data: {
-        isStation: true,
-        laneId: lane.id,
-        label: lane.label,
-        laneType: lane.type,
-        glyph: STATION_GLYPH[lane.type] ?? '🍳',
-      },
-    });
     visualLanes.push({
       id: lane.id,
       label: lane.label,
@@ -804,8 +652,6 @@ export function calculateNotationLayout(
   for (const p of leafPlacements) {
     const above = aboveExtent.get(p.rowLaneId)!;
     p.node.y = rowY(p.rowLaneId) - above;
-    // A leaf sits a whole above-spine extent above its row's line. Recording
-    // that lets a badge be put back on a leaf-ONLY row after a restore.
     p.node.spineOffset = above;
     nodes.push(p.node);
   }
@@ -823,9 +669,9 @@ export function calculateNotationLayout(
   // 2-line label plus both chips reaches ~146px, past any fixed pitch), not a
   // constant — otherwise the lost-and-found overlaps itself.
   const placedIds = new Set(nodes.map(n => n.id));
-  // `laneOrder` really can be empty here (a graph with nodes but no lanes), so
+  // `rows` really can be empty here (a graph with nodes but no lanes), so
   // this one is a genuine fallback, not a defensive `??`.
-  const lastLane = laneOrder[laneOrder.length - 1];
+  const lastLane = rows[rows.length - 1];
   let strayY =
     cursorY + (lastLane ? belowExtent.get(lastLane.id)! : 0) + NOTATION.ROW_BREATHING;
   for (const node of graph.nodes) {
@@ -863,26 +709,6 @@ export function calculateNotationLayout(
     }
   }
 
-  // Synthetic spine stub from each station badge to its row's first item, so
-  // the badge reads as the row's anchor rather than a floating decoration.
-  //
-  // THE ONE PLACE A SYNTHETIC EDGE IS MINTED. It is marked here, and the flag
-  // rides all the way into the ReactFlow edge's `data`, so that every consumer
-  // (the save path, the edge walkers, the physics sim, the re-anchor below)
-  // tests the marker instead of re-deriving "is this synthetic?" from the id.
-  for (const lane of laneOrder) {
-    const first = (spineByLane.get(lane.id) ?? [])[0];
-    if (!first) continue;
-    const stationId = stationIdByLane.get(lane.id)!;
-    edges.push({
-      id: `${stationId}->${first.id}`,
-      sourceId: stationId,
-      targetId: first.id,
-      kind: 'spine',
-      synthetic: true,
-    });
-  }
-
   // ── 7. Bounds ─────────────────────────────────────────────────────────────
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const n of nodes) {
@@ -900,83 +726,4 @@ export function calculateNotationLayout(
   visualLanes.forEach(l => { l.width = width; });
 
   return { nodes, edges, lanes: visualLanes, width, height };
-}
-
-/**
- * Re-anchor every station badge onto its row's ACTUAL leftmost spine item.
- *
- * `calculateNotationLayout` is a from-scratch engine, so saved/dragged
- * positions (issue #268) can only be applied to its OUTPUT. But the overlay
- * skips station badges — they are synthetic and not draggable — which leaves
- * each badge on the freshly-computed row pitch while its row's real nodes jump
- * to their saved ys. Any layout saved before the dynamic-pitch change therefore
- * renders with detached badges and diagonal stub edges climbing to them.
- *
- * Running this AFTER the overlay puts the badge back on its row's line and
- * re-targets the stub at whatever is now leftmost (a drag can reorder a row).
- * On a fresh layout it is a no-op, so the overlay path and the fresh path stay
- * on one code path.
- */
-export function reanchorNotationStations(layout: NotationLayoutGraph): NotationLayoutGraph {
-  const centerX = (n: NotationVisualNode) => n.x + n.width / 2;
-
-  // Which lane each station badge belongs to, resolved from the NODE'S ROLE —
-  // never from its id. Testing an id prefix here was a corruption bug: a real
-  // recipe node called `notation-station-<an existing laneId>` matched, and the
-  // edge pass below silently re-pointed its REAL edges at another node, which
-  // `buildGraphForSave` then wrote into the recipe as changed `inputs`.
-  const laneOfStationNode = new Map<string, string>();
-  for (const n of layout.nodes) {
-    if (n.role === 'station') laneOfStationNode.set(n.id, n.laneId);
-  }
-  if (laneOfStationNode.size === 0) return layout;
-
-  // A row's line is recovered from its leftmost surviving member. Spine items
-  // are preferred; a lane holding nothing but floating leaves still has a row,
-  // and its badge would otherwise keep the pre-overlay pitch forever. Strays
-  // never anchor: they render as 'state' and can carry a real laneId, but they
-  // sit in a column far below the rows.
-  const spineAnchorByLane = new Map<string, NotationVisualNode>();
-  const leafAnchorByLane = new Map<string, NotationVisualNode>();
-  for (const n of layout.nodes) {
-    if (n.stray) continue;
-    const into =
-      n.role === 'verb' || n.role === 'state' ? spineAnchorByLane
-        : n.role === 'leaf' ? leafAnchorByLane
-        : undefined;
-    if (!into) continue;
-    const current = into.get(n.laneId);
-    if (!current || centerX(n) < centerX(current)) into.set(n.laneId, n);
-  }
-
-  const anchorFor = (laneId: string) =>
-    spineAnchorByLane.get(laneId) ?? leafAnchorByLane.get(laneId);
-
-  // `spineOffset` is how far below the node's own top its row's line ran when
-  // the layout placed it, so this works for a leaf (a whole above-spine extent)
-  // exactly as it does for a spine item (half its height).
-  const spineYOf = (anchor: NotationVisualNode) =>
-    anchor.y + (anchor.spineOffset ?? anchor.height / 2);
-
-  const nodes = layout.nodes.map(n => {
-    if (n.role !== 'station') return n;
-    const anchor = anchorFor(n.laneId);
-    if (!anchor) return n;
-    const y = spineYOf(anchor) - n.height / 2;
-    return y === n.y ? n : { ...n, y };
-  });
-
-  const edges = layout.edges.map(e => {
-    // Only the synthetic stub is ours to re-point, and only the minting site
-    // gets to say which edges those are.
-    if (!e.synthetic) return e;
-    const laneId = laneOfStationNode.get(e.sourceId);
-    if (laneId === undefined) return e;
-    // Leaf-only lanes have no stub edge to move; the badge above is enough.
-    const anchor = spineAnchorByLane.get(laneId);
-    if (!anchor || anchor.id === e.targetId) return e;
-    return { ...e, id: `${e.sourceId}->${anchor.id}`, targetId: anchor.id };
-  });
-
-  return { ...layout, nodes, edges };
 }

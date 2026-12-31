@@ -42,7 +42,7 @@ const CHIP_BG = '#fdf3d3';
 const CHIP_INK = '#7c5b06';
 
 // Renders an action node that matched a cooking-verb glyph (see verbs.ts) as
-// a small circle sitting directly ON the station spine line, per the
+// a small circle sitting directly ON the lane's spine line, per the
 // "Notation" layout preset mockup (Panel B).
 const NotationVerbNode: React.FC<any> = ({ data, selected }) => {
     const match = classifyVerb(data?.text ?? '');

@@ -130,6 +130,9 @@ jobs:
             PROMPT="/resolve-issue"
           fi
           echo "Executing: gemini --approval-mode=yolo -p \"$PROMPT\""
+          # Without pipefail the step takes tee's exit code, and a run where
+          # Gemini failed outright (no API credit, bad key) goes green.
+          set -o pipefail
           gemini --approval-mode=yolo -p "$PROMPT" 2>&1 | tee "$RUNNER_TEMP/gemini-run.log"
 
       # The gemini CLI exits 0 even when the agent failed its contract —

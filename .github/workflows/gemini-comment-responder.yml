@@ -118,6 +118,9 @@ jobs:
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
           GEMINI_MODEL: gemini-3.1-pro-preview
         run: |
+          # Without pipefail the step takes tee's exit code, and a run where
+          # Gemini failed outright (no API credit, bad key) goes green.
+          set -o pipefail
           gemini --approval-mode=yolo -p "/address-comment ${{ github.event.issue.number }} $RUNNER_TEMP/agent-input" 2>&1 | tee "$RUNNER_TEMP/gemini-run.log"
 
       - name: Collect and scrub agent logs

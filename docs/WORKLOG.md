@@ -124,6 +124,14 @@ Changes from the old rules: `icon_queue` was `allow read, write: if true` — **
 
 ---
 
+## 2026-12-27 — Feedback triage was failing silently for seven weeks
+
+**⚠️ INCIDENT — green runs that triaged nothing.** From 2026-11-06, 50 of 51 *Feedback Triage* runs died on the Gemini call with `402: Your prepayment credits are depleted`, yet GitHub showed each one as a success. (The other, 12-25, failed in `npm ci` and did go red.) No report is lost: a doc is only marked `triage` once handled, so the backlog is still in Firestore and is picked up by the first run after the credit is topped up.
+
+**Root cause of the silence.** The step was `gemini … | tee log` under GitHub's default `bash -e`, which has no `pipefail`, so the step reported `tee`'s exit code. The issue solver and comment responder had the same line. All three now `set -o pipefail`, so an empty balance or a bad key turns the run red.
+
+---
+
 ## 2026-12-28 — CI: `ubuntu-latest` rolled to 26.04 and broke every PR's `e2e`
 
 **What broke.** Overnight, GitHub's `ubuntu-latest` label rolled to **Ubuntu 26.04** (runner image `ubuntu-26.04`, version `20261214.36.1`). The `e2e` job died at `npx playwright install --with-deps` with `ERROR: Playwright does not support chromium on ubuntu26.04-x64` — **before a single spec ran**, so the failure looks like a test failure in the checks list but no test ever executed. PR #348's `e2e` passed at 2026-12-27T14:11Z; PR #352's failed at 2026-12-28T03:36Z, which brackets the roll.
